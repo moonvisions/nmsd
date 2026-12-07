@@ -1,4 +1,3 @@
-// test
 'use strict';
 // Round 160 (the owner: "make a Google Gmail and or Facebook sign in"): signing in with Google or Facebook.
 //
