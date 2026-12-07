@@ -1583,6 +1583,7 @@ function handle(req, res) {
   if (route === '/privacy' || route === '/privacy.html') { legal(res, 'privacy'); return true; }
   if (route === '/admin/players') { admin(req, res); return true; }
   if (require('./accountdelete').ROUTES.includes(route)) { require('./accountdelete').handle(req, res, deleteApi); return true; }   // Round 115 (launchA): the public "delete my account" page
+  if (route.startsWith('/auth/')) { require('./social').handle(req, res, socialApi); return true; }   // Round 160: Google / Facebook sign-in
   if (!route.startsWith('/players/')) return false;
 
   if (req.method === 'OPTIONS') {
@@ -1958,6 +1959,66 @@ async function deleteByLogin(login, password, ip) {
   console.log('players: an account was deleted from the web page');
   return { status: 200, ok: true, username };
 }
+
+// Round 160 (the owner: "a Google Gmail and or Facebook sign in"): an account by Google / Facebook (social.js does the
+// talking to them). The same provider id -> that account; else the same VERIFIED email -> that account (linked from now on);
+// else a new account (only when the player ticked "I agree ... and I'm 13 or older" in the game). A social-only account has
+// no password (signing in with a password can't match it); it can still sign in with the same button any time.
+let socialIndex = null;
+function findSocial(provider, id) {
+  const tag = provider + ':' + id;
+  if (socialIndex) {
+    const key = socialIndex.get(tag);
+    const p = key ? state.players[key] : null;
+    if (p && p.social && p.social[provider] === id) return key;
+  }
+  socialIndex = new Map();   // (built again from the accounts - also after a backup was merged in)
+  for (const [key, p] of Object.entries(state.players)) {
+    if (p && p.social) for (const [pr, sid] of Object.entries(p.social)) socialIndex.set(pr + ':' + sid, key);
+  }
+  return socialIndex.get(tag) || '';
+}
+
+function freeUsername(name) {
+  let base = cleanUsername(String(name || '').replace(/\s+/g, '')).slice(0, 12);
+  if (base.length < 3 || rude(base)) base = 'Raver';
+  if (!state.players[base.toLowerCase()]) return base;
+  for (let i = 0; i < 50; i++) {
+    const n = base + (100 + crypto.randomInt(9900));
+    if (!state.players[n.toLowerCase()]) return n.slice(0, 16);
+  }
+  return 'Raver' + crypto.randomInt(100000, 999999);
+}
+
+async function socialSignIn({ provider, id, email, name, device, agree }) {
+  if (!ready) return { ok: false, message: 'The server is starting up - try again in a few seconds.' };
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(String(id || '')) || !['google', 'facebook'].includes(provider)) return { ok: false, message: "Couldn't read who you are - try again." };
+  email = cleanEmail(email);
+  let key = findSocial(provider, id);
+  if (!key && validEmail(email)) key = byEmail.get(email) || '';
+  let p = key ? state.players[key] : null;
+  if (!p) {
+    if (!agree) return { ok: false, message: 'Please tick "I agree" in the game first, then sign in again.' };
+    if (!validEmail(email)) return { ok: false, message: `Your ${provider === 'google' ? 'Google' : 'Facebook'} account didn't share an email address - sign up with an email in the game instead.` };
+    if (accountCount() >= MAX_PLAYERS) return { ok: false, message: 'Sign-ups are full right now.' };
+    const username = freeUsername(name || email.split('@')[0]);
+    key = username.toLowerCase();
+    p = { uid: newUid(), username, email, pass: '', created: now(), updated: now(), seen: now(), terms: { version: TERMS_VERSION, at: now(), age13: true }, tokens: [], social: {} };
+    state.players[key] = p;
+    countCache = -1;
+    byEmail.set(email, key);
+    byUid.set(p.uid, key);
+  }
+  p.social = Object.assign({}, p.social || {}, { [provider]: String(id) });
+  if (socialIndex) socialIndex.set(provider + ':' + id, key);
+  p.seen = now();
+  noteDevice(p, device);
+  const token = newToken(p);
+  save(true, key);
+  return Object.assign({ ok: true, username: p.username, email: p.email, uid: p.uid, termsOk: !!(p.terms && p.terms.version === TERMS_VERSION), via: provider }, issued(p, token));
+}
+
+const socialApi = { socialSignIn, limited, ipOf, isReady: () => ready };
 
 const deleteApi = { deleteByLogin, ipOf, contact: CONTACT, company: COMPANY, style: () => LEGAL_STYLE, esc: s => esc0(s), isReady: () => ready };
 
