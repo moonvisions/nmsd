@@ -1667,6 +1667,12 @@ async function route2(route, req, res, body, ip) {
       return json(res, 200, Object.assign({ ok: true, username, email, uid: p.uid }, issued(p, token)));   // Round 111: + expires, expiresIn, sessionDays
     }
 
+    case '/players/claim': {   // Round 160: a Google / Facebook sign-up picks its username
+      const r = await claimUsername(body, ip);
+      const status = r.status; delete r.status;
+      return json(res, status, r);
+    }
+
     case '/players/signin': {
       if (peek('in|' + ip, 50, 3600000)) return json(res, 429, { ok: false, message: 'Too many wrong tries from this network - wait a while and try again.' });
       const login = String(body.login || body.username || '').trim();
@@ -1990,6 +1996,40 @@ function freeUsername(name) {
   return 'Raver' + crypto.randomInt(100000, 999999);
 }
 
+// Round 160: claim -> {provider, id, email, device, at} - a Google / Facebook sign-up waiting for its username (30 minutes)
+const pendingClaims = new Map();
+const CLAIM_MS = 30 * 60 * 1000;
+function sweepClaims() {
+  const t = Date.now();
+  for (const [c, v] of pendingClaims) if (t - v.at > CLAIM_MS) pendingClaims.delete(c);
+}
+
+async function claimUsername(body, ip) {
+  if (limited('claim|' + ip, 60, 3600000)) return { status: 429, ok: false, message: 'Too many tries - wait a while and try again.' };
+  sweepClaims();
+  const c = pendingClaims.get(String(body.claim || ''));
+  if (!c) return { status: 410, ok: false, message: 'That sign-up ran out - tap Google / Facebook again.' };
+  const username = cleanUsername(body.username);
+  const key = username.toLowerCase();
+  if (username.length < 3) return { status: 400, ok: false, field: 'username', message: 'Pick a username: 3 to 16 letters or numbers (_ . - are fine too).' };
+  if (rude(username)) return { status: 400, ok: false, field: 'username', message: "That username isn't allowed - try another." };
+  if (state.players[key]) return { status: 409, ok: false, field: 'username', message: `"${username}" is taken - try another.` };
+  const existing = findSocial(c.provider, c.id) || byEmail.get(c.email);
+  if (existing && state.players[existing]) { pendingClaims.delete(String(body.claim)); return { status: 409, ok: false, message: 'That account already exists - sign in with the same button.' }; }
+  if (accountCount() >= MAX_PLAYERS) return { status: 503, ok: false, message: 'Sign-ups are full right now.' };
+  pendingClaims.delete(String(body.claim));
+  const p = { uid: newUid(), username, email: c.email, pass: '', created: now(), updated: now(), seen: now(), terms: { version: TERMS_VERSION, at: now(), age13: true }, tokens: [], social: { [c.provider]: c.id } };
+  noteDevice(p, c.device);
+  state.players[key] = p;
+  countCache = -1;
+  byEmail.set(c.email, key);
+  byUid.set(p.uid, key);
+  if (socialIndex) socialIndex.set(c.provider + ':' + c.id, key);
+  const token = newToken(p);
+  save(true, key);
+  return Object.assign({ status: 200, ok: true, username, email: c.email, uid: p.uid, termsOk: true, via: c.provider }, issued(p, token));
+}
+
 async function socialSignIn({ provider, id, email, name, device, agree }) {
   if (!ready) return { ok: false, message: 'The server is starting up - try again in a few seconds.' };
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(String(id || '')) || !['google', 'facebook'].includes(provider)) return { ok: false, message: "Couldn't read who you are - try again." };
@@ -2001,13 +2041,12 @@ async function socialSignIn({ provider, id, email, name, device, agree }) {
     if (!agree) return { ok: false, message: 'Please tick "I agree" in the game first, then sign in again.' };
     if (!validEmail(email)) return { ok: false, message: `Your ${provider === 'google' ? 'Google' : 'Facebook'} account didn't share an email address - sign up with an email in the game instead.` };
     if (accountCount() >= MAX_PLAYERS) return { ok: false, message: 'Sign-ups are full right now.' };
-    const username = freeUsername(name || email.split('@')[0]);
-    key = username.toLowerCase();
-    p = { uid: newUid(), username, email, pass: '', created: now(), updated: now(), seen: now(), terms: { version: TERMS_VERSION, at: now(), age13: true }, tokens: [], social: {} };
-    state.players[key] = p;
-    countCache = -1;
-    byEmail.set(email, key);
-    byUid.set(p.uid, key);
+    // Round 160 (the owner: "once someone uses FB or gmail sign up, it must take them to where they can add their username"):
+    // no account yet - the game gets a one-time claim and shows "Pick your username"; /players/claim makes the account.
+    sweepClaims();
+    const claim = crypto.randomBytes(24).toString('hex');
+    pendingClaims.set(claim, { provider, id: String(id), email, device, at: Date.now() });
+    return { ok: true, needsUsername: true, claim, suggested: freeUsername(name || email.split('@')[0]), email, via: provider };
   }
   p.social = Object.assign({}, p.social || {}, { [provider]: String(id) });
   if (socialIndex) socialIndex.set(provider + ':' + id, key);
