@@ -165,6 +165,7 @@ function handle(req, res, api) {
         }
         w.done = reply;
         w.at = Date.now();
+        if (reply.needsUsername) return page(res, 200, 'Almost there!', 'Go back to the game to pick your username. You can close this page.');
         return page(res, 200, `You're signed in, ${reply.username}!`, 'Go back to the game - it carries on by itself. You can close this page.');
       })
       .catch(err => {
