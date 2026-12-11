@@ -112,6 +112,10 @@ const { WebSocketServer } = require('ws');
 
 const PORT = process.env.PORT || 8080;
 const MAX_GUESTS = 16;
+// Round 163 (share): "Share my festival" - a career host's shared room takes at most SHARE_MAX_GUESTS friends (11 people
+// with the host). The host's game sends {"relay":"share"} once its room is open; older games never do, so their rooms
+// keep MAX_GUESTS. Never the public festival (it isn't a /host room) and never a live event.
+const SHARE_MAX_GUESTS = 10;
 const MAX_MESSAGE = 8 * 1024 * 1024;
 const MAX_ROOMS = 500;
 const MAX_BUFFERED = 4 * 1024 * 1024;   // a guest this far behind is dropped rather than eating memory
@@ -640,9 +644,57 @@ function bigOf(room, now) {
   return room.big && room.big.until > (now || Date.now()) ? room.big : null;
 }
 
+// ---------------------------------------------------------------- Round 163 (share): the shared-festival link page
+const JOIN_PAGE_PER_MINUTE = 30;          // /join/<code> pages per address per minute (more: the "not open" page, so codes can't be swept)
+const joinPageHits = new Map();           // ip -> recent times
+const GAME_DOWNLOAD = 'https://github.com/moonvisions/nmsd/releases/latest';   // the same page as the game's PlatformConfig.DownloadsPage
+
+/** Round 163 (share): "You're invited to <festival>" with an Open in game button (nmsd://join/CODE), or "isn't open right now". */
+function joinPage(req, res, rawCode) {
+  const esc = payments.escapeHtml;
+  const code = String(rawCode || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+  const forwarded = (req.headers['x-forwarded-for'] || '').toString().split(',').map(s => s.trim()).filter(Boolean);
+  const ip = forwarded.length ? forwarded[forwarded.length - 1] : (req.socket.remoteAddress || '');
+  const now = Date.now();
+  const hits = (joinPageHits.get(ip) || []).filter(t => now - t < 60000);
+  hits.push(now);
+  joinPageHits.set(ip, hits);
+  if (joinPageHits.size > 20000) joinPageHits.clear();
+  const room = code && hits.length <= JOIN_PAGE_PER_MINUTE ? rooms.get(code) : null;
+  const open = !!(room && room.host && !room.isPublic && !room.event);   // live events are ticket-only, the public festival has no code
+  let body;
+  if (open) {
+    const meta = room.meta || {};
+    const title = (meta.title && meta.title !== 'A festival') ? meta.title : '';
+    const host = meta.host || room.host.accountName || '';
+    const people = room.guests.size + 1, cap = guestCap(room) + 1;
+    const name = title || (host ? `${host}'s festival` : 'a festival');
+    body = `<p class="kick">You're invited to</p><h1>${esc(name)}</h1>` +
+      (host ? `<p class="sub">Hosted by ${esc(host)}</p>` : '') +
+      `<p class="sub">${people}/${cap} people here &middot; room ${esc(code)}</p>` +
+      `<a class="btn" href="nmsd://join/${esc(code)}">Open in game</a>` +
+      `<p class="small">Nothing happens? Open New Moon, Same Dark and paste this invite under Settings &gt; Online:<br><b>${esc(code)}@${esc(String(req.headers.host || 'nmsd.onrender.com').replace(/[^a-zA-Z0-9.:-]/g, ''))}</b></p>`;
+  } else {
+    body = `<h1>This festival isn't open right now</h1><p class="sub">Ask your friend to open the game.</p>`;
+  }
+  body += `<p class="get">Don't have it? <a href="${GAME_DOWNLOAD}">Get the game</a></p>`;
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>New Moon, Same Dark</title><meta name="robots" content="noindex">
+<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b0b12;color:#ece6d6;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;text-align:center}
+main{max-width:440px;padding:32px 20px}.brand{color:#d4af37;letter-spacing:.2em;font-size:13px;text-transform:uppercase;margin:0 0 28px}
+.kick{color:#a59f90;margin:0}h1{font-size:28px;margin:6px 0 10px;color:#f3e6bf}.sub{color:#a59f90;margin:4px 0}
+.btn{display:block;margin:28px 0 18px;padding:18px;border-radius:14px;background:#d4af37;color:#0b0b12;font-weight:700;font-size:20px;text-decoration:none}
+.small{font-size:13px;color:#7d786c;line-height:1.5}.get{margin-top:28px}.get a,.small b{color:#d4af37}</style></head>
+<body><main><p class="brand">&#9790; New Moon, Same Dark</p>${body}</main></body></html>`;
+  res.writeHead(open ? 200 : 404, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff',
+    'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; img-src 'none'; base-uri 'none'; form-action 'none'" });
+  res.end(html);
+}
+
 /** Round 58: how many guests a room takes right now (events 32; Big Night up to its size; otherwise 16). */
 function guestCap(room, now) {
   if (room.event) return MAX_EVENT_GUESTS;
+  if (room.shared) return SHARE_MAX_GUESTS;   // Round 163 (share): a shared career festival - 10 friends, even on a Big Night
   const big = bigOf(room, now);
   return big ? Math.max(MAX_GUESTS, big.size - 1) : MAX_GUESTS;
 }
@@ -2417,6 +2469,11 @@ function handleHttp(req, res) {
   }
   // Round 66: the public festival - a cheap "I'm alive" for an uptime pinger, its head count and clock, its DJ times.
   const pathOnly = req.url ? req.url.split('?')[0] : '';
+  // Round 163 (share): GET /join/<CODE> - the page a shared festival link opens (see joinPage).
+  if (req.method === 'GET' && /^\/join\/[^/]*\/?$/.test(pathOnly)) {
+    joinPage(req, res, pathOnly.split('/')[2] || '');
+    return;
+  }
   // (Round 115 (launchB): /healthz is answered by liveops.handle above - "ok" plus the numbers that matter.)
   if (pathOnly === '/public') {
     publicInfo(req, res);
@@ -2674,6 +2731,12 @@ wss.on('connection', (ws, req) => {
         fileReport(code, room, 0, ws, Number(packet.report.g), Number(packet.report.reason) | 0, clip(packet.report.name, 18));
         return;
       }
+      if (packet.relay === 'share') {
+        // Round 163 (share): the host shared its career festival - from now on it takes at most SHARE_MAX_GUESTS friends
+        // (anyone already in stays). Not for live events or the public festival.
+        if (!room.event && !room.isPublic) room.shared = true;
+        return;
+      }
       if (typeof packet.bignight === 'object' && packet.bignight !== null) {
         // Round 58: the host asks for a Big Night room.
         askBigNight(code, room, packet.bignight);
@@ -2857,7 +2920,8 @@ wss.on('connection', (ws, req) => {
     }
     ws.build = buildOf(url);   // Round 110
     if (room.guests.size >= guestCap(room)) {   // Round 58: Big Night rooms hold more
-      send(ws, JSON.stringify({ t: 'bye', from: 0, text: 'That festival is full right now - try again in a bit, or pick another one.' }));
+      const fullText = room.shared ? `That festival is full (${SHARE_MAX_GUESTS}/${SHARE_MAX_GUESTS})` : 'That festival is full right now - try again in a bit, or pick another one.';   // Round 163 (share)
+      send(ws, JSON.stringify({ t: 'bye', from: 0, text: fullText }));
       ws.close(1000, 'full');
       return;
     }
