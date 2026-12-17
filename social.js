@@ -80,11 +80,11 @@ const PROVIDERS = {
         client_id: process.env.FACEBOOK_APP_ID, client_secret: process.env.FACEBOOK_APP_SECRET, redirect_uri: redirect, code
       }));
       const t = await r.json();
-      if (!r.ok || !t.access_token) throw new Error('facebook token ' + r.status);
+      if (!r.ok || !t.access_token) throw new Error('facebook token ' + r.status + ' ' + JSON.stringify((t && t.error) || t).slice(0, 300));
       // appsecret_proof: Facebook's own check that the call comes from this server
       const proof = crypto.createHmac('sha256', process.env.FACEBOOK_APP_SECRET).update(t.access_token).digest('hex');
       const u = await (await fetch('https://graph.facebook.com/v19.0/me?' + new URLSearchParams({ fields: 'id,first_name,email', access_token: t.access_token, appsecret_proof: proof }))).json();
-      if (!u || !u.id) throw new Error('facebook me');
+      if (!u || !u.id) throw new Error('facebook me ' + JSON.stringify((u && u.error) || u).slice(0, 300));
       return { id: String(u.id), email: String(u.email || ''), name: String(u.first_name || '') };
     }
   }
